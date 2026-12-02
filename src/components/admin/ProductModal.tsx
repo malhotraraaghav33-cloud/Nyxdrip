@@ -52,6 +52,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   // The database stores original_price/category_name, while some UI paths use camelCase.
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
 
     setName(product?.name || '');
     setSlug(product?.slug || '');
@@ -66,7 +67,26 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     setStyle(product?.style || 'Gothic');
     setMaterials(product?.materials || '316L Surgical Stainless Steel');
     setColors(Array.isArray(product?.colors) ? product.colors.join(', ') : (product?.color || 'Silver'));
+
+    // products.stock is sellable stock (quantity minus reservations).
+    // Admin edits the physical inventory quantity instead.
     setStock(product?.stock != null ? String(product.stock) : '20');
+    if (product?.id) {
+      supabase
+        .from('inventory')
+        .select('quantity')
+        .eq('product_id', product.id)
+        .maybeSingle()
+        .then(({ data, error }) => {
+          if (cancelled) return;
+          if (error) {
+            showToast('Inventory Load Failed', error.message, 'error');
+          } else if (data?.quantity != null) {
+            setStock(String(data.quantity));
+          }
+        });
+    }
+
     setBadge(product?.badge || '');
     setIsActive(product?.is_active !== undefined ? product.is_active : true);
     setIsNewArrival(Boolean(product?.is_new_arrival || product?.isNewArrival));
@@ -74,6 +94,8 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     setImages(Array.isArray(product?.images) ? product.images : []);
     setUploadError(null);
     setSaving(false);
+
+    return () => { cancelled = true; };
   }, [isOpen, product?.id]);
 
   if (!isOpen) return null;
@@ -179,15 +201,16 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       };
 
       if (isEditing) {
-        // Update product
+        // The DB trigger derives products.stock from inventory.quantity -
+        // reserved_quantity. Never write products.stock directly here.
+        const { stock: _stock, ...productFields } = payload;
         const { error: updateError } = await supabase
           .from('products')
-          .update(payload)
+          .update(productFields)
           .eq('id', product.id);
 
         if (updateError) throw updateError;
 
-        // Upsert inventory
         const { error: inventoryError } = await supabase
           .from('inventory')
           .upsert({
@@ -195,7 +218,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
             quantity: stockNum,
             updated_at: new Date().toISOString(),
           }, { onConflict: 'product_id' });
-        if (inventoryError) console.warn('Product saved; inventory mirror update failed:', inventoryError.message);
+        if (inventoryError) throw inventoryError;
 
         showToast('Product Updated', `${name} changes have been applied.`, 'success');
       } else {
@@ -217,7 +240,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
               quantity: stockNum,
               updated_at: new Date().toISOString(),
             }, { onConflict: 'product_id' });
-          if (inventoryError) console.warn('Product saved; inventory mirror insert failed:', inventoryError.message);
+          if (inventoryError) throw inventoryError;
         }
 
         showToast('Product Added', `${name} is now in the database.`, 'success');
