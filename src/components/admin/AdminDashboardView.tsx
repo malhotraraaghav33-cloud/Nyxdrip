@@ -343,36 +343,66 @@ export const AdminDashboardView: React.FC = () => {
 
   // Product Actions: Stock, Toggle Publish, Delete
   const handleSaveStock = async (prodId: string) => {
-    const newStockNum = parseInt(tempStockValue, 10);
-    if (isNaN(newStockNum) || newStockNum < 0) {
-      showToast('Invalid Stock', 'Please enter a non-negative number.', 'error');
+    const newStockNum = Number(tempStockValue);
+    if (!Number.isInteger(newStockNum) || newStockNum < 0) {
+      showToast('Invalid Stock', 'Please enter a whole number greater than or equal to zero.', 'error');
       return;
     }
 
     try {
-      await supabase
-        .from('products')
-        .update({ stock: newStockNum, updated_at: new Date().toISOString() })
-        .eq('id', prodId);
+      // inventory.quantity is the source of truth. products.stock is maintained
+      // by trg_sync_product_stock and represents quantity minus reservations.
+      const { data: inventoryRow, error: inventoryReadError } = await supabase
+        .from('inventory')
+        .select('reserved_quantity')
+        .eq('product_id', prodId)
+        .maybeSingle();
 
-      try {
-        await supabase
+      if (inventoryReadError) throw inventoryReadError;
+
+      const physicalQuantity = newStockNum + Number(inventoryRow?.reserved_quantity || 0);
+      const now = new Date().toISOString();
+
+      if (inventoryRow) {
+        const { data: updatedInventory, error: inventoryUpdateError } = await supabase
           .from('inventory')
-          .upsert({ product_id: prodId, quantity: newStockNum, updated_at: new Date().toISOString() }, { onConflict: 'product_id' });
-      } catch {
-        // safe
+          .update({ quantity: physicalQuantity, updated_at: now })
+          .eq('product_id', prodId)
+          .select('product_id')
+          .maybeSingle();
+
+        if (inventoryUpdateError) throw inventoryUpdateError;
+        if (!updatedInventory) {
+          throw new Error('Inventory was not updated. Please check admin access and try again.');
+        }
+      } else {
+        const { error: inventoryInsertError } = await supabase
+          .from('inventory')
+          .insert({ product_id: prodId, quantity: physicalQuantity, updated_at: now });
+
+        if (inventoryInsertError) throw inventoryInsertError;
       }
 
+      // Read the database-triggered value back; never show a success toast
+      // for a request that PostgREST rejected or silently returned no row.
+      const { data: savedProduct, error: productReadError } = await supabase
+        .from('products')
+        .select('stock')
+        .eq('id', prodId)
+        .single();
+
+      if (productReadError) throw productReadError;
+
       setProducts((prev) =>
-        prev.map((p) => (p.id === prodId ? { ...p, stock: newStockNum } : p))
+        prev.map((p) => (p.id === prodId ? { ...p, stock: savedProduct.stock } : p))
       );
       setEditingStockId(null);
       invalidateProductsCache();
       await refreshProducts();
-      showToast('Inventory Updated', `Stock quantity set to ${newStockNum}.`, 'success');
+      showToast('Inventory Updated', `Available stock set to ${savedProduct.stock}.`, 'success');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Stock update failed';
-      showToast('Error', msg, 'error');
+      showToast('Stock Update Failed', msg, 'error');
     }
   };
 
